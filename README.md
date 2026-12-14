@@ -4,7 +4,9 @@
 [![npm downloads](https://img.shields.io/npm/dm/amazon-scraper-api-sdk)](https://www.npmjs.com/package/amazon-scraper-api-sdk)
 [![license](https://img.shields.io/npm/l/amazon-scraper-api-sdk)](./LICENSE)
 
-Official Node.js / TypeScript SDK for **[Amazon Scraper API](https://www.amazonscraperapi.com/)**. Pay only for successful (2xx) responses — non-2xx never cost you anything. Pricing starts at $0.90 per 1,000 requests on pay-as-you-go, drops to a flat **$0.50 per 1,000 requests** on Custom plans. 1,000 free requests on signup, no card. Drop into any Node.js project to fetch structured Amazon product data, run keyword searches, or queue async batches with webhook callbacks.
+Official Node.js / TypeScript SDK for **[Amazon Scraper API](https://www.amazonscraperapi.com/)**. Pay only for successful (2xx) responses: each successful request costs 5 credits and failed requests cost 0. Pricing starts at $0.90 / 1,000 requests (5,000 credits) on pay-as-you-go and drops to a flat **$0.50 / 1,000 requests (5,000 credits)** on Custom plans. The free tier is 1,000 requests (5,000 credits), one time, no card. Drop into any Node.js project to fetch structured Amazon product data, all sellers' offers, Best Sellers and New Releases charts, keyword searches, or queue async batches with webhook callbacks, for any delivery ZIP or postcode.
+
+> **Full docs & endpoint reference:** https://amazonscraperapi.com/docs
 
 ## Benchmark (live production, 2026-04)
 
@@ -15,10 +17,10 @@ Measured on our own infrastructure against a 30-query mixed international set:
 | Median latency (product, US) | **~2.6 s** |
 | P95 latency | **~6 s** |
 | P99 latency | ~10.5 s |
-| Price / 1,000 Amazon products | **$0.50** flat |
+| Price | **$0.50 / 1,000 requests (5,000 credits)** on Custom plans |
 | Concurrent threads (entry paid plan) | **50** |
 | Marketplaces supported | **20+** |
-| Billing unit | per successful (2xx) response |
+| Billing unit | per successful (2xx) request, 5 credits; failed requests cost 0 |
 
 ---
 
@@ -86,6 +88,63 @@ for (const p of results.products) {
 }
 ```
 
+## All sellers' offers for an ASIN
+
+`offers()` returns every seller's offer from Amazon's offer panel: price, shipping, condition, seller rating, FBA and the Buy Box winner. 10 offers per page, 5 credits per page returned.
+
+```typescript
+const o = await asa.offers({ query: 'B09HN3Q81F', domain: 'com', zip_code: '10001' });
+
+console.log(o.total_offers, o.buybox?.seller_name, o.buybox?.price);
+for (const offer of o.offers) {
+  console.log(offer.position, offer.seller_name, offer.price, offer.shipping_price, offer.condition_code);
+}
+
+// Every page in one request (5 credits per page returned, capped by max_pages):
+const all = await asa.offers({ query: 'B09HN3Q81F', all_pages: true, max_pages: 3, condition: 'new' });
+console.log(all.pages_fetched, all.has_more);
+```
+
+Filters: `condition` (`new` | `used`), `prime_only`, `page` (1-based) or `all_pages` with `max_pages` (1-10).
+
+## Best Sellers and New Releases
+
+`bestsellers()` returns one chart page: 50 ranked products with ASIN, title, price, rating and reviews, plus the category's breadcrumbs and subcategory node ids. 5 credits per page; a partial page (`partial: true`) is free.
+
+```typescript
+const chart = await asa.bestsellers({ domain: 'com', category: 'electronics', page: 1 });
+for (const item of chart.items) console.log(item.rank, item.asin, item.title, item.price);
+
+// Hot New Releases, ranks 51-100:
+const fresh = await asa.bestsellers({ domain: 'de', list: 'new_releases', category: 'ce-de', page: 2 });
+```
+
+`category` takes a browse node id (`281407`), a department slug (`electronics`), `slug/node`, or an Amazon chart URL. Omit it for the all-departments page.
+
+### Category ids (free)
+
+`bestsellerCategories()` returns departments and subcategories with their node ids. It costs 0 credits and is cached for 24 hours.
+
+```typescript
+const root = await asa.bestsellerCategories({ domain: 'com' });
+console.log(root.subcategories.map((c) => c.slug)); // departments
+
+const electronics = await asa.bestsellerCategories({ domain: 'com', category: 'electronics' });
+console.log(electronics.subcategories.map((c) => [c.name, c.node]));
+```
+
+## Delivery location (ZIP code / postcode)
+
+Pass `zip_code` to `product()`, `search()` or `offers()` to get price, Buy Box, stock and delivery dates as a shopper at that address sees them. No extra credits.
+
+```typescript
+const p = await asa.product({ query: 'B01N5IB20Q', domain: 'com', zip_code: '96813' });
+console.log(p.delivery_location);
+// { zip_code: '96813', city: 'HONOLULU', label: 'Deliver to Honolulu 96813', country_code: 'US', source: 'zip_code' }
+```
+
+Supported: `com` (ZIP), `co.uk` (postcode), `de` (PLZ), `fr` (product only), `it`, `es`, `ca`, `com.mx`, `com.br`, `co.jp`, `se`, `pl`, `in`, `sg`. Other marketplaces return 400. If Amazon will not render the requested location you get `502 location_unavailable` (not charged), never data for another address. See the [delivery location guide](https://amazonscraperapi.com/docs/guides/delivery-location).
+
 ## Async batch (up to 1,000 ASINs with webhook callback)
 
 ```typescript
@@ -107,6 +166,8 @@ console.log('webhook secret:', batch.webhook_signature_secret);
 const status = await asa.getBatch(batch.id);
 console.log(`${status.processed_count}/${status.total_count} processed`);
 ```
+
+Batch `endpoint` can be `amazon.product`, `amazon.search`, `amazon.offers` or `amazon.bestsellers` (bestsellers items take `{ domain, list, category, page }` and no `query`).
 
 ## Verifying webhook signatures
 
@@ -171,16 +232,29 @@ try {
 | 401 | `INVALID_API_KEY` | Missing, malformed, or revoked key | Verify `ASA_API_KEY` env; rotate if leaked |
 | 402 | `INSUFFICIENT_CREDITS` | Credit balance empty | Top up; balance refreshed on renewal |
 | 404 | `product_not_found` | ASIN delisted, malformed, or not on this marketplace | Don't retry; drop the ASIN |
+| 404 | `category_not_found` | No Best Sellers chart for this category on this marketplace | Check the id with `bestsellerCategories()` |
 | 429 | `RATE_LIMITED` | Over request-rate budget | Wait `error.retry_after_ms`, then retry |
 | 429 | `CONCURRENCY_LIMIT` | Over plan's parallel-thread cap | Drop parallelism or upgrade plan. `X-Concurrency-Limit` + `X-Concurrency-Remaining` headers guide backoff |
 | 502 | `target_unreachable` | Amazon blocked every internal retry (`last_block_reason` says why) | Retry after 60s or more. Not charged |
 | 502 | `extraction_failed` | Amazon returned a page we can't parse | Retry later; report with `X-Request-Id` if it persists. Not charged |
+| 502 | `location_unavailable` | Amazon did not accept the requested `zip_code` right now | Retry after 60s or more, or drop `zip_code`. Not charged |
 | 503 | `SERVICE_OVERLOADED` | Global circuit breaker tripped | Honor `Retry-After: 60`. Rare; alerts us automatically |
 | 500 | `INTERNAL_ERROR` | Our bug | Report with `X-Request-Id` |
 
 The default request timeout is 120s (the API's own ceiling); override it with `new AmazonScraperAPI(key, { timeoutMs })`.
 
-**Flat-credit promise:** all non-2xx responses are free. A basic request costs 5 credits (billing unit; end-customer price is $0.90 per 1,000 basic requests PAYG). Future JS-rendered calls will cost 15 credits. `X-Request-Id` header is returned on every response — paste it in any support ticket and we'll trace the request in under a minute.
+**Billing:** each successful request costs 5 credits and failed (non-2xx) requests cost 0, so $0.90 / 1,000 requests (5,000 credits) on pay-as-you-go. Offers cost 5 credits per page returned, a Best Sellers page costs 5 credits (partial pages are free), and the categories endpoint is free. The `X-Request-Id` header is returned on every response: paste it in any support ticket and we'll trace the request in under a minute.
+
+## Endpoints
+
+| Method | Endpoint | Cost |
+|---|---|---|
+| `product()` | `GET /api/v1/amazon/product` | 5 credits |
+| `search()` | `GET /api/v1/amazon/search` | 5 credits per page |
+| `offers()` | `GET /api/v1/amazon/offers` | 5 credits per page returned |
+| `bestsellers()` | `GET /api/v1/amazon/bestsellers` | 5 credits per page; partial pages free |
+| `bestsellerCategories()` | `GET /api/v1/amazon/bestsellers/categories` | free |
+| `createBatch()` / `getBatch()` / `listBatches()` | `/api/v1/amazon/batch` | per item, as above |
 
 ## API reference (typed)
 
@@ -194,6 +268,7 @@ class AmazonScraperAPI {
     language?: string;                        // 'en_US', 'de_DE', etc.
     add_html?: boolean;                       // include raw HTML in response
     country?: string;                         // residential IP country (ISO-2)
+    zip_code?: string;                        // delivery location, e.g. '10001'
   }): Promise<any>;                           // product JSON, ~55 fields
 
   search(params: {
@@ -202,10 +277,37 @@ class AmazonScraperAPI {
     sort_by?: 'best_match' | 'price_asc' | 'price_desc' | 'avg_customer_review' | 'newest';
     start_page?: number;                      // 1-based; one page per call
     pages?: number;                           // accepted but currently ignored
+    zip_code?: string;                        // delivery location
   }): Promise<any>;                           // { page, products: [...] }
 
+  offers(params: {
+    query: string;                            // ASIN
+    domain?: AmazonDomain;
+    page?: number;                            // 1-based, 10 offers per page
+    all_pages?: boolean;                      // every page, up to max_pages
+    max_pages?: number;                       // 1-10, default 10
+    condition?: 'new' | 'used';
+    prime_only?: boolean;
+    zip_code?: string;                        // delivery location
+  }): Promise<AmazonOffersResponse>;
+
+  bestsellers(params?: {
+    domain?: AmazonDomain;
+    list?: 'best_sellers' | 'new_releases';
+    category?: string;                        // node id, slug, slug/node or chart URL
+    page?: 1 | 2;                             // ranks 1-50 or 51-100
+    country?: string;
+  }): Promise<AmazonBestsellersResponse>;
+
+  bestsellerCategories(params?: {
+    domain?: AmazonDomain;
+    list?: 'best_sellers' | 'new_releases';
+    category?: string;
+    country?: string;
+  }): Promise<AmazonBestsellerCategoriesResponse>;
+
   createBatch(params: {
-    endpoint: 'amazon.product' | 'amazon.search';
+    endpoint: 'amazon.product' | 'amazon.search' | 'amazon.offers' | 'amazon.bestsellers';
     items: Array<Record<string, unknown>>;
     webhook_url?: string;
   }): Promise<BatchCreateResponse>;
@@ -216,7 +318,7 @@ class AmazonScraperAPI {
 
 ## Get an API key
 
-[app.amazonscraperapi.com](https://app.amazonscraperapi.com). **1,000 free requests on signup, no credit card required.**
+[app.amazonscraperapi.com](https://app.amazonscraperapi.com). **1,000 free requests (5,000 credits), one time, no credit card required.**
 
 ## Links
 
